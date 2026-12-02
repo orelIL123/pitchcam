@@ -21,7 +21,7 @@ jobs:
           ORGS_JSON=$(flyctl orgs list --json 2>/dev/null || echo '{}')
           ORG=$(echo "$ORGS_JSON" | python3 -c "import sys,json;w=sys.argv[1];d=json.load(sys.stdin);s=list(d.keys()) if isinstance(d,dict) else [o.get('slug') for o in d];print(w if w in s else next((x for x in s if w.replace('-','') in x.replace('-','')),s[0] if s else w))" "$FLY_ORG")
           echo "Using org: $ORG"; FLY_ORG="$ORG"
-          flyctl apps list --org "$FLY_ORG" | grep -q "^$FLY_APP\b" || flyctl apps create "$FLY_APP" --org "$FLY_ORG"
+          flyctl status -a "$FLY_APP" >/dev/null 2>&1 || flyctl apps create "$FLY_APP" --org "$FLY_ORG"
           flyctl volumes list -a "$FLY_APP" | grep -q pitchdata || flyctl volumes create pitchdata -a "$FLY_APP" --region fra --size 20 --yes
       - name: Deploy
         run: flyctl deploy --remote-only -a "$FLY_APP"
