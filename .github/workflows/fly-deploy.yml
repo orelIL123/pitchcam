@@ -1,0 +1,25 @@
+name: Deploy to Fly.io
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    concurrency: deploy-fly
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      FLY_ORG: orel895-gmail-com
+      FLY_APP: pitchcam-orel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Create app and volume (first run only)
+        run: |
+          sed -i "s/^app = .*/app = \"$FLY_APP\"/" fly.toml
+          flyctl apps list --org "$FLY_ORG" | grep -q "^$FLY_APP\b" || flyctl apps create "$FLY_APP" --org "$FLY_ORG"
+          flyctl volumes list -a "$FLY_APP" | grep -q pitchdata || flyctl volumes create pitchdata -a "$FLY_APP" --region fra --size 20 --yes
+      - name: Deploy
+        run: flyctl deploy --remote-only -a "$FLY_APP"
+      - name: Show URL
+        run: echo "https://$FLY_APP.fly.dev"

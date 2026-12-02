@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PitchCam – צפייה</title>
+<style>
+  body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,"Segoe UI",Arial,sans-serif}
+  main{max-width:900px;margin:0 auto;padding:14px}
+  h1{font-size:20px;margin:6px 0 12px}
+  video{width:100%;background:#000;border-radius:12px;max-height:70vh}
+  .tabs{display:flex;gap:8px;margin:10px 0;flex-wrap:wrap}
+  button{font:inherit;border:0;border-radius:10px;padding:10px 16px;background:#21262d;color:#e6edf3;font-size:15px}
+  button.on{background:#1f8f4a}
+  #info{color:#9aa7b4;font-size:14px;margin-top:6px}
+  #bar{height:34px;position:relative;background:#161b22;border-radius:8px;margin-top:10px;cursor:pointer;overflow:hidden}
+  #bar .seg{position:absolute;top:0;bottom:0;background:#1f8f4a;opacity:.85}
+  #bar .seg.b{background:#2f6fdb} #bar .seg.c{background:#a371f7} #bar .seg.d{background:#d29922}
+  #cursor{position:absolute;top:0;bottom:0;width:2px;background:#fff}
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">צפייה</h1>
+  <video id="v" controls playsinline></video>
+  <div class="tabs" id="tabs"></div>
+  <div id="bar"><div id="cursor"></div></div>
+  <div id="info"></div>
+</main>
+<script>
+const $ = (s) => document.getElementById(s);
+const GAME = new URLSearchParams(location.search).get('g');
+let M = null, cur = null, pos = 0, t0 = 0, t1 = 0;
+
+async function load() {
+  const r = await fetch(`/api/g/${GAME}`); if (!r.ok) { $('title').textContent = 'משחק לא נמצא'; return; }
+  M = await r.json(); $('title').textContent = M.name + (M.closed ? '' : ' • חי');
+  const all = M.cams.flatMap((c) => c.segs.map((s) => s.t)); if (!all.length) { $('info').textContent = 'עוד אין מקטעים.'; return; }
+  t0 = Math.min(...all); t1 = Math.max(...M.cams.flatMap((c) => c.segs.map((s) => s.t + s.d)));
+  drawTabs(); drawBar(); if (!cur) select(M.cams.find((c) => c.segs.length) || M.cams[0], t0);
+}
+function drawTabs() {
+  $('tabs').innerHTML = '';
+  M.cams.forEach((c) => { const b = document.createElement('button'); b.textContent = `מצלמה ${c.label}${c.retired ? ' (הוחלפה)' : ''} • ${c.segs.length}`; b.className = cur && cur.id === c.id ? 'on' : ''; b.onclick = () => select(c, currentT()); $('tabs').appendChild(b); });
+}
+function drawBar() {
+  const bar = $('bar'); bar.querySelectorAll('.seg').forEach((e) => e.remove());
+  const span = Math.max(1, t1 - t0); const h = 100 / Math.max(1, M.cams.length);
+  M.cams.forEach((c, ci) => c.segs.forEach((s) => { const e = document.createElement('div'); e.className = 'seg ' + 'abcd'[ci % 4]; e.style.right = ((s.t - t0) / span * 100) + '%'; e.style.width = Math.max(0.2, s.d / span * 100) + '%'; e.style.top = (ci * h) + '%'; e.style.height = h + '%'; bar.insertBefore(e, $('cursor')); }));
+}
+let curSeg = null;
+function currentT() { return curSeg ? curSeg.t + ($('v').currentTime * 1000 || 0) : t0; }
+function segAt(c, T) {
+  let best = null; for (const s of c.segs) { if (s.t <= T + 50) best = s; else break; }
+  if (!best) best = c.segs[0];
+  return best;
+}
+function select(c, T) {
+  cur = c; drawTabs(); if (!c.segs.length) return;
+  const s = segAt(c, T); play(s, Math.max(0, (T - s.t) / 1000));
+}
+function play(s, offset) {
+  curSeg = s; const v = $('v'); v.src = `/api/g/${GAME}/seg/${cur.id}/${s.file}`;
+  v.onloadedmetadata = () => { try { if (offset > 0 && offset < (v.duration || 99)) v.currentTime = offset; } catch {} v.play().catch(() => {}); };
+  $('info').textContent = `מקטע ${s.i} • ${new Date(s.t).toLocaleTimeString('he-IL')}`;
+}
+$('v').onended = () => {
+  const i = cur.segs.findIndex((s) => s.i === curSeg.i); const nx = cur.segs[i + 1];
+  if (nx) play(nx, 0); else setTimeout(refresh, 3000);
+};
+$('v').onerror = () => { const i = cur.segs.findIndex((s) => s.i === curSeg.i); const nx = cur.segs[i + 1]; if (nx) play(nx, 0); }; // skip broken segment
+$('bar').onclick = (e) => { const r = $('bar').getBoundingClientRect(); const f = 1 - (e.clientX - r.left) / r.width; select(cur, t0 + f * (t1 - t0)); };
+setInterval(() => { if (!t1) return; const f = (currentT() - t0) / Math.max(1, t1 - t0); $('cursor').style.right = (Math.min(1, Math.max(0, f)) * 100) + '%'; }, 500);
+async function refresh() { const keep = cur && cur.id; await load(); if (keep) cur = M.cams.find((c) => c.id === keep); if (curSeg && cur) { const i = cur.segs.findIndex((s) => s.i === curSeg.i); if (cur.segs[i + 1]) play(cur.segs[i + 1], 0); } }
+setInterval(() => { if (M && !M.closed) { const keep = cur; fetch(`/api/g/${GAME}`).then((r) => r.json()).then((m) => { M = m; if (keep) cur = M.cams.find((c) => c.id === keep.id); const all = M.cams.flatMap((c) => c.segs.map((s) => s.t + s.d)); if (all.length) t1 = Math.max(...all); drawBar(); drawTabs(); }); } }, 15000);
+load();
+</script>
+</body>
+</html>

@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>PitchCam – מצלמה</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#000;color:#fff;font-family:system-ui,-apple-system,"Segoe UI",Arial,sans-serif;height:100dvh;overflow:hidden}
+  #v{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+  #ui{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:space-between;padding:max(12px,env(safe-area-inset-top)) 12px max(12px,env(safe-area-inset-bottom))}
+  .bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .chip{background:rgba(0,0,0,.6);border-radius:20px;padding:6px 12px;font-size:14px}
+  .rec{color:#ff4d4d;font-weight:700}
+  .bad{color:#ffb020}
+  button{font:inherit;border:0;border-radius:14px;padding:14px 18px;font-size:17px;font-weight:600;background:#1f8f4a;color:#fff}
+  button.sec{background:rgba(60,60,60,.85)}
+  button.stop{background:#c0392b}
+  #center{display:flex;flex-direction:column;gap:14px;align-items:center;text-align:center;padding:24px}
+  #center h1{margin:0;font-size:24px}
+  #center p{margin:0;max-width:340px;color:#ccc;line-height:1.5;font-size:15px}
+  #cal{position:fixed;inset:0;display:none;background:#000;touch-action:none}
+  #cal canvas{width:100%;height:100%;object-fit:contain}
+  #calmsg{position:fixed;top:max(12px,env(safe-area-inset-top));left:12px;right:12px;text-align:center;background:rgba(0,0,0,.7);padding:10px;border-radius:12px}
+  .hide{display:none!important}
+</style>
+</head>
+<body>
+<video id="v" autoplay muted playsinline></video>
+
+<div id="ui">
+  <div class="bar" id="top">
+    <span class="chip" id="cLabel">מצלמה –</span>
+    <span class="chip rec hide" id="cRec">● מקליט <span id="cTime">00:00</span></span>
+    <span class="chip" id="cUp">הועלה 0</span>
+    <span class="chip" id="cQ">בתור 0</span>
+    <span class="chip bad hide" id="cWarn"></span>
+    <span class="chip hide" id="cBat"></span>
+  </div>
+
+  <div id="center">
+    <h1 id="title">מוכנים לצלם?</h1>
+    <p id="hint">הנח את הטלפון על חצובה/כיסא מול המגרש, בצורה אופקית, וחבר למטען. המסך חייב להישאר דלוק והדף פתוח. הסרטון עולה ישר לשרת ולא נשמר בטלפון.</p>
+    <button id="btnStart">התחל לצלם</button>
+  </div>
+
+  <div class="bar hide" id="bottom" style="justify-content:space-between">
+    <button class="sec" id="btnCal">סרוק מגרש</button>
+    <button class="sec" id="btnFlip">הפוך מצלמה</button>
+    <button class="stop" id="btnStop">סיים</button>
+  </div>
+</div>
+
+<div id="cal"><canvas id="calc"></canvas><div id="calmsg"></div>
+  <div class="bar" style="position:fixed;bottom:max(12px,env(safe-area-inset-bottom));left:12px;right:12px;justify-content:space-between">
+    <button class="sec" id="calUndo">בטל נקודה</button><button class="sec" id="calCancel">סגור</button>
+  </div>
+</div>
+
+<script>
+const $ = (s) => document.getElementById(s);
+const qs = new URLSearchParams(location.search);
+const GAME = qs.get('g');
+const SEG_MS = 10000;
+const MAX_QUEUE = 18;           // ~3 minutes in memory, then oldest dropped
+const BITRATE_HI = 2500000, BITRATE_LO = 1200000;
+
+let stream, cam = null, offset = 0, idx = 0, queue = [], uploaded = 0, dropped = 0;
+let recorder = null, running = false, segTimer = null, segStart = 0, startedAt = 0, facing = 'environment';
+let wakeLock = null, uploading = false, mime = '', ext = 'mp4';
+
+function pickMime() {
+  const c = ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+  for (const m of c) if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m;
+  return '';
+}
+function warn(t) { const w = $('cWarn'); if (!t) { w.classList.add('hide'); return; } w.textContent = t; w.classList.remove('hide'); }
+function fmt(s) { return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); }
+
+async function api(path, opts) { const r = await fetch(`/api/g/${GAME}${path}`, opts); if (!r.ok) throw new Error(r.status); return r.json(); }
+
+async function getStream() {
+  const base = { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } };
+  try { return await navigator.mediaDevices.getUserMedia({ video: base, audio: true }); }
+  catch (e) { return await navigator.mediaDevices.getUserMedia({ video: base, audio: false }); }
+}
+
+async function register() {
+  const saved = sessionStorage.getItem('pc_cam_' + GAME);
+  if (saved) { const s = JSON.parse(saved); cam = s; idx = s.idx || 0; }
+  const t0 = Date.now();
+  if (!cam) {
+    const body = { replace: qs.get('replace') || undefined };
+    const r = await fetch(`/api/g/${GAME}/cam`, { method: 'POST', body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(r.status === 409 ? 'יש כבר מספר מקסימלי של מצלמות' : 'לא נמצא משחק');
+    const j = await r.json();
+    cam = { id: j.camId, label: j.label, idx: 0 };
+    offset = j.serverTime - (t0 + Date.now()) / 2;
+  } else {
+    const j = await (await fetch(`/api/g/${GAME}`)).json();
+    offset = j.serverTime - (t0 + Date.now()) / 2;
+  }
+  $('cLabel').textContent = 'מצלמה ' + cam.label;
+}
+
+function startSegment() {
+  if (!running) return;
+  const q = queue.length;
+  const bps = q >= 6 ? BITRATE_LO : BITRATE_HI;      // adaptive: fall back when the network lags
+  const opts = { videoBitsPerSecond: bps }; if (mime) opts.mimeType = mime;
+  const rec = new MediaRecorder(stream, opts);
+  const parts = []; const myIdx = idx++; const t = Date.now() + offset;
+  rec.ondataavailable = (e) => { if (e.data && e.data.size) parts.push(e.data); };
+  rec.onstop = () => {
+    const blob = new Blob(parts, { type: rec.mimeType || mime });
+    if (blob.size > 1000) enqueue({ i: myIdx, t: Math.round(t), d: Date.now() + offset - t, blob });
+    cam.idx = idx; sessionStorage.setItem('pc_cam_' + GAME, JSON.stringify(cam));
+  };
+  rec.start();
+  recorder = rec;
+  segTimer = setTimeout(() => { try { rec.stop(); } catch {} startSegment(); }, SEG_MS);
+}
+
+function enqueue(seg) {
+  queue.push(seg);
+  while (queue.length > MAX_QUEUE) { queue.shift(); dropped++; }
+  drawStatus(); pump();
+}
+
+async function pump() {
+  if (uploading) return; uploading = true;
+  let wait = 1000;
+  while (queue.length && cam) {
+    const s = queue[0];
+    try {
+      const r = await fetch(`/api/g/${GAME}/cam/${cam.id}/seg?i=${s.i}&t=${s.t}&d=${Math.round(s.d)}&ext=${ext}`, { method: 'PUT', body: s.blob });
+      if (!r.ok && r.status !== 400) throw new Error(r.status);
+      queue.shift(); uploaded++; wait = 1000; warn(dropped ? `דולגו ${dropped} מקטעים` : '');
+    } catch (e) { warn('אין קליטה – מנסה שוב'); await new Promise((r) => setTimeout(r, wait)); wait = Math.min(wait * 1.6, 10000); }
+    drawStatus();
+  }
+  uploading = false;
+}
+
+function drawStatus() {
+  $('cUp').textContent = 'הועלה ' + uploaded;
+  $('cQ').textContent = 'בתור ' + queue.length;
+}
+
+async function keepAwake() {
+  try { if ('wakeLock' in navigator) { wakeLock = await navigator.wakeLock.request('screen'); } } catch {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && running) keepAwake();
+  else if (document.visibilityState === 'hidden' && running) warn('הדף ברקע – הצילום עלול לעצור');
+});
+
+async function start() {
+  if (!GAME) { alert('חסר קוד משחק בקישור'); return; }
+  try {
+    stream = await getStream();
+    $('v').srcObject = stream;
+    mime = pickMime(); ext = mime.includes('webm') ? 'webm' : 'mp4';
+    await register();
+  } catch (e) { alert(e.message || 'לא ניתן לפתוח מצלמה. ודא שנתת הרשאה ושהדף נפתח ב-HTTPS.'); return; }
+  running = true; startedAt = Date.now();
+  $('center').classList.add('hide'); $('bottom').classList.remove('hide'); $('cRec').classList.remove('hide');
+  keepAwake(); startSegment();
+  setInterval(() => { if (running) $('cTime').textContent = fmt(Math.floor((Date.now() - startedAt) / 1000)); }, 1000);
+  if (navigator.getBattery) navigator.getBattery().then((b) => { const f = () => { const e = $('cBat'); e.classList.remove('hide'); e.textContent = '🔋 ' + Math.round(b.level * 100) + '%' + (b.charging ? ' ⚡' : ''); }; f(); b.onlevelchange = f; b.onchargingchange = f; });
+  window.addEventListener('online', pump);
+}
+
+async function stop() {
+  if (!confirm('לסיים את הצילום במצלמה הזו?')) return;
+  running = false; clearTimeout(segTimer);
+  try { recorder.stop(); } catch {}
+  await new Promise((r) => setTimeout(r, 400));
+  stream.getTracks().forEach((t) => t.stop());
+  $('bottom').classList.add('hide'); $('cRec').classList.add('hide');
+  $('center').classList.remove('hide'); $('title').textContent = 'מעלה את המקטעים האחרונים…';
+  $('hint').textContent = 'אל תסגור את הדף עד שהתור מתרוקן.'; $('btnStart').classList.add('hide');
+  sessionStorage.removeItem('pc_cam_' + GAME);
+  pump();
+  const iv = setInterval(() => { if (!queue.length && !uploading) { clearInterval(iv); $('title').textContent = 'הכל הועלה ✔'; $('hint').textContent = 'אפשר לסגור. הסרטון זמין בדף הצפייה.'; } }, 500);
+}
+
+async function flip() {
+  facing = facing === 'environment' ? 'user' : 'environment';
+  clearTimeout(segTimer); try { recorder.stop(); } catch {}
+  stream.getTracks().forEach((t) => t.stop());
+  stream = await getStream(); $('v').srcObject = stream; startSegment();
+}
+
+// ---- pitch scan: tap 4 corners + 2 goals on a frozen frame ----
+const STEPS = ['סמן פינה 1 של המגרש', 'סמן פינה 2 (עם כיוון השעון)', 'סמן פינה 3', 'סמן פינה 4', 'סמן את מרכז שער 1', 'סמן את מרכז שער 2'];
+let pts = [], calImg = null;
+function openCal() {
+  const v = $('v'); const c = $('calc'); c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext('2d').drawImage(v, 0, 0); calImg = c.getContext('2d').getImageData(0, 0, c.width, c.height);
+  pts = []; $('cal').style.display = 'block'; drawCal();
+}
+function drawCal() {
+  const c = $('calc'); const x = c.getContext('2d'); x.putImageData(calImg, 0, 0);
+  x.lineWidth = Math.max(3, c.width / 300); x.strokeStyle = '#2bff88'; x.fillStyle = '#2bff88';
+  if (pts.length > 1) { x.beginPath(); pts.slice(0, 4).forEach((p, i) => (i ? x.lineTo(p[0] * c.width, p[1] * c.height) : x.moveTo(p[0] * c.width, p[1] * c.height))); if (pts.length >= 4) x.closePath(); x.stroke(); }
+  pts.forEach((p, i) => { x.beginPath(); x.arc(p[0] * c.width, p[1] * c.height, c.width / 120, 0, 7); x.fillStyle = i < 4 ? '#2bff88' : '#ffcc00'; x.fill(); });
+  $('calmsg').textContent = pts.length < 6 ? STEPS[pts.length] : 'שומר…';
+}
+$('calc').addEventListener('click', async (e) => {
+  if (pts.length >= 6) return;
+  const c = $('calc'); const r = c.getBoundingClientRect();
+  const scale = Math.min(r.width / c.width, r.height / c.height);
+  const dw = c.width * scale, dh = c.height * scale, ox = (r.width - dw) / 2, oy = (r.height - dh) / 2;
+  const nx = (e.clientX - r.left - ox) / dw, ny = (e.clientY - r.top - oy) / dh;
+  if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
+  pts.push([+nx.toFixed(4), +ny.toFixed(4)]); drawCal();
+  if (pts.length === 6) {
+    try { await api('/calib', { method: 'POST', body: JSON.stringify({ cam: cam.id, corners: pts.slice(0, 4), goals: pts.slice(4), w: c.width, h: c.height }) }); $('calmsg').textContent = 'המגרש נשמר ✔'; }
+    catch { $('calmsg').textContent = 'שמירה נכשלה'; }
+    setTimeout(() => ($('cal').style.display = 'none'), 900);
+  }
+});
+$('calUndo').onclick = () => { pts.pop(); drawCal(); };
+$('calCancel').onclick = () => ($('cal').style.display = 'none');
+$('btnCal').onclick = openCal;
+$('btnStart').onclick = start; $('btnStop').onclick = stop; $('btnFlip').onclick = flip;
+</script>
+</body>
+</html>

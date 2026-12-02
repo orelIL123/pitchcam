@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PitchCam</title>
+<style>
+  body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,"Segoe UI",Arial,sans-serif;display:flex;justify-content:center}
+  main{width:100%;max-width:520px;padding:28px 18px}
+  h1{margin:0 0 6px;font-size:28px} p.s{margin:0 0 22px;color:#9aa7b4}
+  input,button{font:inherit;border-radius:12px;border:0;padding:14px;width:100%;font-size:17px}
+  input{background:#161b22;color:#e6edf3;border:1px solid #30363d;margin-bottom:10px}
+  button{background:#1f8f4a;color:#fff;font-weight:600;margin-bottom:10px}
+  button.sec{background:#21262d}
+  .card{background:#161b22;border:1px solid #30363d;border-radius:14px;padding:16px;margin-top:16px}
+  .card h3{margin:0 0 8px;font-size:16px} .card code{display:block;direction:ltr;text-align:left;word-break:break-all;background:#0d1117;padding:8px;border-radius:8px;font-size:13px;margin-bottom:10px}
+  .hide{display:none}
+</style>
+</head>
+<body>
+<main>
+  <h1>⚽ PitchCam</h1>
+  <p class="s">מצלמים משחק מהטלפון, והסרטון עולה ישר לשרת.</p>
+  <input id="name" placeholder="שם המשחק (למשל: מוצ״ש רמת גן)">
+  <button id="go">פתח משחק חדש</button>
+
+  <div id="out" class="hide">
+    <div class="card"><h3>📷 קישור מצלמה</h3><code id="camUrl"></code>
+      <button id="wa1">שלח בוואטסאפ לטלפון המצלם</button>
+      <button class="sec" id="cp1">העתק קישור</button>
+      <p style="margin:0;color:#9aa7b4;font-size:14px">אותו קישור גם לטלפון שני. כל טלפון שנכנס הופך למצלמה נוספת (A, B…).</p></div>
+    <div class="card"><h3>▶ קישור צפייה</h3><code id="watchUrl"></code>
+      <button class="sec" id="cp2">העתק קישור</button>
+      <button id="open">פתח צפייה</button></div>
+  </div>
+</main>
+<script>
+const $ = (s) => document.getElementById(s);
+$('go').onclick = async () => {
+  const r = await (await fetch('/api/games', { method: 'POST', body: JSON.stringify({ name: $('name').value }) })).json();
+  const base = location.origin;
+  const cam = `${base}/cam.html?g=${r.id}`, watch = `${base}/watch.html?g=${r.id}`;
+  $('camUrl').textContent = cam; $('watchUrl').textContent = watch; $('out').classList.remove('hide');
+  $('wa1').onclick = () => window.open('https://wa.me/?text=' + encodeURIComponent('מצלמה למשחק: ' + cam));
+  $('cp1').onclick = () => navigator.clipboard.writeText(cam);
+  $('cp2').onclick = () => navigator.clipboard.writeText(watch);
+  $('open').onclick = () => (location.href = watch);
+};
+</script>
+</body>
+</html>
