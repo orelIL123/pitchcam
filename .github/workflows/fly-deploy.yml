@@ -27,3 +27,12 @@ jobs:
         run: flyctl deploy --remote-only -a "$FLY_APP"
       - name: Show URL
         run: echo "https://$FLY_APP.fly.dev"
+      - name: Smoke test live app
+        run: |
+          U="https://$FLY_APP.fly.dev"
+          for p in / /cam.html /watch.html; do c=$(curl -s -o /dev/null -w "%{http_code}" "$U$p"); echo "$p $c"; [ "$c" = 200 ] || exit 1; done
+          G=$(curl -sf -X POST "$U/api/games" -d '{"name":"smoke"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])"); echo "game $G"
+          C=$(curl -sf -X POST "$U/api/g/$G/cam" -d '{}' | python3 -c "import sys,json;print(json.load(sys.stdin)['camId'])"); echo "cam $C"
+          ffmpeg -v error -f lavfi -i testsrc2=size=1280x720:rate=30:duration=3 -c:v libx264 -pix_fmt yuv420p -movflags +frag_keyframe+empty_moov /tmp/s.mp4 || sudo apt-get install -y ffmpeg >/dev/null && ffmpeg -y -v error -f lavfi -i testsrc2=size=1280x720:rate=30:duration=3 -c:v libx264 -pix_fmt yuv420p -movflags +frag_keyframe+empty_moov /tmp/s.mp4
+          curl -sf -X PUT --data-binary @/tmp/s.mp4 "$U/api/g/$G/cam/$C/seg?i=0&t=$(date +%s000)&d=3000&ext=mp4"; echo
+          curl -sf "$U/api/g/$G" | python3 -c "import sys,json;m=json.load(sys.stdin);n=len(m['cams'][0]['segs']);print('segments on server:',n);sys.exit(0 if n==1 else 1)"
