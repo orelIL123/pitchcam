@@ -105,11 +105,13 @@ async function api(req, res, url) {
     return serveFile(req, res, path.join(gdir(game.id), cid, file));
   }
 
-  // POST /api/g/:id/calib {cam, corners:[[x,y]x4], goals:[[x,y]x2]} -> store pitch calibration (used later for AI)
+  // POST /api/g/:id/calib {cam, mode: full|half1|half2, img:[[x,y]x4] (frame-normalized), pitch:[[u,v]x4], H:[9], w, h}
+  // H maps normalized pitch coords (u along length, 0=goal 1, 1=goal 2; v across width) to frame-normalized image coords.
   if (parts[3] === 'calib' && m === 'POST') {
     const b = JSON.parse((await readBody(req, 16384)).toString() || '{}');
-    if (!safe(b.cam) || !Array.isArray(b.corners) || b.corners.length !== 4) return send(res, 400, { error: 'bad' });
-    game.calibration[b.cam] = { corners: b.corners, goals: b.goals || [], w: b.w, h: b.h, at: Date.now() };
+    const num = (a, n, k) => Array.isArray(a) && a.length === n && a.every((p) => (k ? Array.isArray(p) && p.length === k && p.every(Number.isFinite) : Number.isFinite(p)));
+    if (!game.cams.some((c) => c.id === b.cam) || !['full', 'half1', 'half2'].includes(b.mode) || !num(b.img, 4, 2) || !num(b.pitch, 4, 2) || !num(b.H, 9)) return send(res, 400, { error: 'bad' });
+    game.calibration[b.cam] = { mode: b.mode, img: b.img, pitch: b.pitch, H: b.H, w: b.w, h: b.h, at: Date.now() };
     saveGame(game);
     return send(res, 200, { ok: true });
   }

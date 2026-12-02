@@ -18,7 +18,7 @@ function mkSeg(f, color) { const r = spawnSync('ffmpeg', ['-y', '-v', 'error', '
   const bad = await fetch(`${base}/api/g/${g}/cam/${B.camId}/seg?i=5&ext=mp4`, { method: 'PUT', body: Buffer.from('x') }); if (bad.status !== 400) fail('tiny segment should be rejected');
   const man = (await j(`/api/g/${g}`)).j; console.log('segments A/B', man.cams[0].segs.length, man.cams[1].segs.length); if (man.cams[0].segs.length !== 3 || man.cams[1].segs.length !== 2) fail('manifest');
   const rg = await fetch(`${base}/api/g/${g}/seg/${A.camId}/000001.mp4`, { headers: { Range: 'bytes=0-99' } }); if (rg.status !== 206) fail('range ' + rg.status);
-  const cal = await j(`/api/g/${g}/calib`, { method: 'POST', body: JSON.stringify({ cam: A.camId, corners: [[0.1, 0.4], [0.9, 0.4], [1, 0.9], [0, 0.9]], goals: [[0.5, 0.4], [0.5, 0.9]], w: 1280, h: 720 }) }); if (cal.s !== 200) fail('calib');
+  const cal = await j(`/api/g/${g}/calib`, { method: 'POST', body: JSON.stringify({ cam: A.camId, mode: "full", img: [[0.1, 0.4], [0.9, 0.4], [1, 0.9], [0, 0.9]], pitch: [[0,0],[0,1],[1,1],[1,0]], H: [1,0,0,0,1,0,0,0,1], w: 1280, h: 720 }) }); if (cal.s !== 200) fail('calib');
   const rep = (await j(`/api/g/${g}/cam`, { method: 'POST', body: JSON.stringify({ replace: A.camId }) })).j; console.log('replacement label', rep.label); if (rep.label !== 'A') fail('replace keeps label');
   const st = spawnSync('node', ['stitch.js', g], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: DATA }, encoding: 'utf8' }); console.log(st.stdout, st.stderr);
   const outA = path.join(DATA, g, 'out', `cam_A_${A.camId}.mp4`); const dur = parseFloat(spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', outA], { encoding: 'utf8' }).stdout);

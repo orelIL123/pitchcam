@@ -23,6 +23,8 @@
   #cal{position:fixed;inset:0;display:none;background:#000;touch-action:none}
   #cal canvas{width:100%;height:100%;object-fit:contain}
   #calmsg{position:fixed;top:max(12px,env(safe-area-inset-top));left:12px;right:12px;text-align:center;background:rgba(0,0,0,.7);padding:10px;border-radius:12px}
+  .calsheet{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(20,20,20,.95);padding:20px;border-radius:16px;display:flex;flex-direction:column;gap:10px;width:min(340px,90vw);text-align:center}
+  .calsheet h2{margin:0 0 4px;font-size:19px} .calsheet p{margin:4px 0 0;color:#bbb;font-size:13px;line-height:1.4}
   .hide{display:none!important}
 </style>
 </head>
@@ -53,8 +55,15 @@
 </div>
 
 <div id="cal"><canvas id="calc"></canvas><div id="calmsg"></div>
-  <div class="bar" style="position:fixed;bottom:max(12px,env(safe-area-inset-bottom));left:12px;right:12px;justify-content:space-between">
-    <button class="sec" id="calUndo">בטל נקודה</button><button class="sec" id="calCancel">סגור</button>
+  <div id="calModes" class="calsheet">
+    <h2>מה הטלפון רואה?</h2>
+    <button data-mode="full">את כל המגרש</button>
+    <button data-mode="half1" class="sec">חצי מגרש – שער 1</button>
+    <button data-mode="half2" class="sec">חצי מגרש – שער 2</button>
+    <p>שני טלפונים, כל אחד על חצי: בטלפון אחד בוחרים "שער 1" ובשני "שער 2".</p>
+  </div>
+  <div class="bar" id="calBar" style="position:fixed;bottom:max(12px,env(safe-area-inset-bottom));left:12px;right:12px;justify-content:space-between">
+    <button class="sec" id="calUndo">בטל נקודה</button><button class="hide" id="calOk">נראה נכון – שמור</button><button class="sec" id="calCancel">סגור</button>
   </div>
 </div>
 
@@ -193,36 +202,99 @@ async function flip() {
   stream = await getStream(); $('v').srcObject = stream; startSegment();
 }
 
-// ---- pitch scan: tap 4 corners + 2 goals on a frozen frame ----
-const STEPS = ['סמן פינה 1 של המגרש', 'סמן פינה 2 (עם כיוון השעון)', 'סמן פינה 3', 'סמן פינה 4', 'סמן את מרכז שער 1', 'סמן את מרכז שער 2'];
-let pts = [], calImg = null;
+// ---- pitch scan ----
+// User walks around the visible pitch area tapping 4 points; we fit a homography (pitch -> image),
+// draw the pitch lines back on the frame so the user can confirm, then save.
+// Pitch coords are normalized: u along length (0 = goal 1, 1 = goal 2), v across width (0..1).
+const MODES = {
+  full:  { name: 'מגרש שלם', pitch: [[0,0],[0,1],[1,1],[1,0]],
+           steps: ['פינה של קו שער 1', 'הפינה השנייה של קו שער 1', 'פינה של קו שער 2 (באותו צד כמו הקודמת)', 'הפינה האחרונה'] },
+  half1: { name: 'חצי מגרש – שער 1', pitch: [[0,0],[0,1],[0.5,1],[0.5,0]],
+           steps: ['פינה של קו השער', 'הפינה השנייה של קו השער', 'קצה קו האמצע (באותו צד כמו הקודמת)', 'הקצה השני של קו האמצע'] },
+  half2: { name: 'חצי מגרש – שער 2', pitch: [[1,1],[1,0],[0.5,0],[0.5,1]],
+           steps: ['פינה של קו השער', 'הפינה השנייה של קו השער', 'קצה קו האמצע (באותו צד כמו הקודמת)', 'הקצה השני של קו האמצע'] },
+};
+const PAD = 0.15;                  // margin around the frame so a corner just outside the picture can still be placed
+let pts = [], calImg = null, calMode = null, H = null, fw = 0, fh = 0;
+
+function solve(A, b) {             // Gaussian elimination, A: n x n
+  const n = b.length; const M = A.map((r, i) => [...r, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    if (Math.abs(M[p][c]) < 1e-12) return null; [M[c], M[p]] = [M[p], M[c]];
+    for (let r = 0; r < n; r++) if (r !== c) { const f = M[r][c] / M[c][c]; for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k]; }
+  }
+  return M.map((r, i) => r[n] / r[i]);
+}
+function homography(src, dst) {    // 3x3 (flattened, h33=1) mapping src -> dst
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) { const [x, y] = src[i], [u, v] = dst[i];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); b.push(u);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y]); b.push(v); }
+  const h = solve(A, b); return h ? [...h, 1] : null;
+}
+function proj(h, x, y) { const w = h[6] * x + h[7] * y + h[8]; return w <= 1e-6 ? null : [(h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w]; }
+function area(p) { let s = 0; for (let i = 0; i < p.length; i++) { const [x1, y1] = p[i], [x2, y2] = p[(i + 1) % p.length]; s += x1 * y2 - x2 * y1; } return s / 2; }
+function convex(p) { let sg = 0; for (let i = 0; i < 4; i++) { const a = p[i], b = p[(i + 1) % 4], c = p[(i + 2) % 4]; const z = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]); if (Math.abs(z) < 1e-9) return false; const s2 = Math.sign(z); if (sg && s2 !== sg) return false; sg = s2; } return true; }
+
 function openCal() {
-  const v = $('v'); const c = $('calc'); c.width = v.videoWidth; c.height = v.videoHeight;
-  c.getContext('2d').drawImage(v, 0, 0); calImg = c.getContext('2d').getImageData(0, 0, c.width, c.height);
-  pts = []; $('cal').style.display = 'block'; drawCal();
+  const v = $('v'); fw = v.videoWidth; fh = v.videoHeight; if (!fw) return;
+  const c = $('calc'); c.width = Math.round(fw * (1 + 2 * PAD)); c.height = Math.round(fh * (1 + 2 * PAD));
+  const t = document.createElement('canvas'); t.width = fw; t.height = fh; t.getContext('2d').drawImage(v, 0, 0); calImg = t;
+  pts = []; H = null; calMode = null; $('cal').style.display = 'block'; $('calModes').classList.remove('hide'); $('calOk').classList.add('hide'); drawCal();
 }
+document.querySelectorAll('#calModes button').forEach((b) => b.onclick = () => { calMode = b.dataset.mode; $('calModes').classList.add('hide'); drawCal(); });
+
+// frame-normalized (0..1 inside the picture, may be slightly outside) <-> canvas pixels
+const toC = (p) => [(p[0] + PAD) * fw, (p[1] + PAD) * fh];
 function drawCal() {
-  const c = $('calc'); const x = c.getContext('2d'); x.putImageData(calImg, 0, 0);
-  x.lineWidth = Math.max(3, c.width / 300); x.strokeStyle = '#2bff88'; x.fillStyle = '#2bff88';
-  if (pts.length > 1) { x.beginPath(); pts.slice(0, 4).forEach((p, i) => (i ? x.lineTo(p[0] * c.width, p[1] * c.height) : x.moveTo(p[0] * c.width, p[1] * c.height))); if (pts.length >= 4) x.closePath(); x.stroke(); }
-  pts.forEach((p, i) => { x.beginPath(); x.arc(p[0] * c.width, p[1] * c.height, c.width / 120, 0, 7); x.fillStyle = i < 4 ? '#2bff88' : '#ffcc00'; x.fill(); });
-  $('calmsg').textContent = pts.length < 6 ? STEPS[pts.length] : 'שומר…';
+  const c = $('calc'); const x = c.getContext('2d');
+  x.fillStyle = '#111'; x.fillRect(0, 0, c.width, c.height); x.drawImage(calImg, PAD * fw, PAD * fh);
+  const lw = Math.max(3, fw / 320);
+  if (H) {                         // confirmation overlay: pitch lines projected into the picture
+    const seg = (a, b, n = 40) => { x.beginPath(); let on = false; for (let i = 0; i <= n; i++) { const u = a[0] + (b[0] - a[0]) * i / n, w = a[1] + (b[1] - a[1]) * i / n; const q = proj(H, u, w); if (!q) { on = false; continue; } const [cx, cy] = toC(q); on ? x.lineTo(cx, cy) : x.moveTo(cx, cy); on = true; } x.stroke(); };
+    x.strokeStyle = 'rgba(255,255,255,.95)'; x.lineWidth = lw;
+    seg([0, 0], [1, 0]); seg([1, 0], [1, 1]); seg([1, 1], [0, 1]); seg([0, 1], [0, 0]); seg([0.5, 0], [0.5, 1]);
+    x.beginPath(); let first = true; for (let i = 0; i <= 48; i++) { const a = i / 48 * 2 * Math.PI; const q = proj(H, 0.5 + 0.075 * Math.cos(a), 0.5 + 0.15 * Math.sin(a)); if (!q) { first = true; continue; } const [cx, cy] = toC(q); first ? x.moveTo(cx, cy) : x.lineTo(cx, cy); first = false; } x.stroke();
+    x.strokeStyle = 'rgba(255,255,255,.45)'; x.setLineDash([lw * 3, lw * 3]); seg([0.25, 0], [0.25, 1]); seg([0.75, 0], [0.75, 1]); x.setLineDash([]);
+    for (const [u, w, col] of [[0, 0.5, '#ffcc00'], [1, 0.5, '#ff6b00']]) { const q = proj(H, u, w); if (q) { const [cx, cy] = toC(q); x.beginPath(); x.arc(cx, cy, fw / 70, 0, 7); x.fillStyle = col; x.fill(); } }
+  }
+  x.lineWidth = lw; x.strokeStyle = '#2bff88';
+  if (pts.length > 1) { x.beginPath(); pts.forEach((p, i) => { const [cx, cy] = toC(p); i ? x.lineTo(cx, cy) : x.moveTo(cx, cy); }); if (pts.length === 4) x.closePath(); x.stroke(); }
+  pts.forEach((p, i) => { const [cx, cy] = toC(p); x.beginPath(); x.arc(cx, cy, fw / 110, 0, 7); x.fillStyle = '#2bff88'; x.fill(); x.fillStyle = '#000'; x.font = `bold ${Math.round(fw / 90)}px sans-serif`; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText(i + 1, cx, cy); });
+  if (!calMode) $('calmsg').textContent = 'סריקת מגרש';
+  else if (pts.length < 4) $('calmsg').textContent = `${MODES[calMode].name} • ${pts.length + 1}/4: ${MODES[calMode].steps[pts.length]}. סמן מסביב לשטח, נקודה אחרי נקודה.`;
+  else $('calmsg').textContent = H ? 'הקווים הלבנים צריכים לשבת על המגרש. העיגול הצהוב = שער 1, הכתום = שער 2.' : 'הנקודות לא יוצרות מרובע תקין – בטל נקודה ונסה שוב';
 }
-$('calc').addEventListener('click', async (e) => {
-  if (pts.length >= 6) return;
+
+$('calc').addEventListener('click', (e) => {
+  if (!calMode || pts.length >= 4) return;
   const c = $('calc'); const r = c.getBoundingClientRect();
   const scale = Math.min(r.width / c.width, r.height / c.height);
   const dw = c.width * scale, dh = c.height * scale, ox = (r.width - dw) / 2, oy = (r.height - dh) / 2;
-  const nx = (e.clientX - r.left - ox) / dw, ny = (e.clientY - r.top - oy) / dh;
-  if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
-  pts.push([+nx.toFixed(4), +ny.toFixed(4)]); drawCal();
-  if (pts.length === 6) {
-    try { await api('/calib', { method: 'POST', body: JSON.stringify({ cam: cam.id, corners: pts.slice(0, 4), goals: pts.slice(4), w: c.width, h: c.height }) }); $('calmsg').textContent = 'המגרש נשמר ✔'; }
-    catch { $('calmsg').textContent = 'שמירה נכשלה'; }
-    setTimeout(() => ($('cal').style.display = 'none'), 900);
-  }
+  const cx = (e.clientX - r.left - ox) / scale, cy = (e.clientY - r.top - oy) / scale;
+  if (cx < 0 || cy < 0 || cx > c.width || cy > c.height) return;
+  pts.push([+(cx / fw - PAD).toFixed(4), +(cy / fh - PAD).toFixed(4)]);
+  if (pts.length === 4) fit();
+  drawCal();
 });
-$('calUndo').onclick = () => { pts.pop(); drawCal(); };
+function fit() {
+  H = null; $('calOk').classList.add('hide');
+  if (!convex(pts)) return;
+  let img = pts.map((p) => [p[0] * fw, p[1] * fh]);
+  // walk must be clockwise on screen so both phones agree on left/right; if not, mirror the order but keep the goal line first
+  if (area(img) < 0) { pts = [pts[1], pts[0], pts[3], pts[2]]; img = pts.map((p) => [p[0] * fw, p[1] * fh]); }
+  const h = homography(MODES[calMode].pitch, pts); if (!h) return;
+  H = h; $('calOk').classList.remove('hide');
+}
+$('calOk').onclick = async () => {
+  try {
+    await api('/calib', { method: 'POST', body: JSON.stringify({ cam: cam.id, mode: calMode, img: pts, pitch: MODES[calMode].pitch, H, w: fw, h: fh }) });
+    $('calmsg').textContent = 'המגרש נשמר ✔'; $('calOk').classList.add('hide');
+    setTimeout(() => ($('cal').style.display = 'none'), 900);
+  } catch { $('calmsg').textContent = 'שמירה נכשלה – נסה שוב'; }
+};
+$('calUndo').onclick = () => { if (!pts.length && calMode) { calMode = null; $('calModes').classList.remove('hide'); } pts.pop(); H = null; $('calOk').classList.add('hide'); drawCal(); };
 $('calCancel').onclick = () => ($('cal').style.display = 'none');
 $('btnCal').onclick = openCal;
 $('btnStart').onclick = start; $('btnStop').onclick = stop; $('btnFlip').onclick = flip;
